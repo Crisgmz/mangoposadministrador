@@ -49,6 +49,12 @@ class EcfOnboardingRepository {
     await _onboarding('sync_fiscal', owner);
   }
 
+  /// Dirección del local (`businesses.address`): la que va como dirección del
+  /// emisor en cada e-CF y en el ticket. Sin ella la activación da rojo.
+  Future<void> saveBusinessAddress(EcfOwner owner, String address) async {
+    await _onboarding('save_business_address', owner, {'address': address});
+  }
+
   /// Empresas asociadas en Alanube con el RNC del negocio.
   Future<List<EcfCompany>> findCompany(EcfOwner owner) async {
     final data = await _onboarding('find_company', owner);
@@ -106,6 +112,7 @@ class EcfOnboardingRepository {
         : null;
   }
 
+  /// [sequenceId]: el tramo que se corrige cuando el tipo ya tiene varios.
   Future<void> saveSequence({
     required EcfOwner owner,
     required String ncfType,
@@ -114,22 +121,64 @@ class EcfOnboardingRepository {
     DateTime? expirationDate,
     String? authorizationNumber,
     int? lastUsed,
+    String? sequenceId,
   }) async {
     await _onboarding('save_sequence', owner, {
       'sequence': {
+        'id': ?sequenceId,
         'ncf_type': ncfType,
         'range_start': rangeStart,
         'range_end': rangeEnd,
-        'expiration_date': expirationDate == null
-            ? null
-            : '${expirationDate.year.toString().padLeft(4, '0')}-'
-                '${expirationDate.month.toString().padLeft(2, '0')}-'
-                '${expirationDate.day.toString().padLeft(2, '0')}',
+        'expiration_date': _isoDate(expirationDate),
         'authorization_number': authorizationNumber,
         'last_used': lastUsed,
       },
     });
   }
+
+  /// Sucursales con el mismo RNC: sus tramos e-NCF y lo emitido en 30 días.
+  Future<EcfAuthorizationOverview> authorizationOverview(EcfOwner owner) async {
+    final data = await _onboarding('authorization_overview', owner);
+    return EcfAuthorizationOverview.fromJson(data);
+  }
+
+  /// Reparte un rango que autorizó la DGII: un tramo nuevo por sucursal, en
+  /// cola detrás del que usa (mangospos 20261116_0007). Todo o nada.
+  Future<EcfSplitResult> splitAuthorization({
+    required EcfOwner owner,
+    required String ncfType,
+    required int rangeStart,
+    required int rangeEnd,
+    required List<({String businessId, int quantity})> allocations,
+    DateTime? expirationDate,
+    String? authorizationNumber,
+  }) async {
+    final data = await _onboarding('split_authorization', owner, {
+      'split': {
+        'ncf_type': ncfType,
+        'range_start': rangeStart,
+        'range_end': rangeEnd,
+        'expiration_date': _isoDate(expirationDate),
+        'authorization_number': authorizationNumber,
+        'allocations': [
+          for (final a in allocations)
+            {'business_id': a.businessId, 'quantity': a.quantity},
+        ],
+      },
+    });
+    return EcfSplitResult.fromJson(data);
+  }
+
+  /// Quita un tramo que todavía está en cola (un rango mal copiado).
+  Future<void> cancelTranche(EcfOwner owner, String trancheId) async {
+    await _onboarding('cancel_tranche', owner, {'tranche_id': trancheId});
+  }
+
+  static String? _isoDate(DateTime? d) => d == null
+      ? null
+      : '${d.year.toString().padLeft(4, '0')}-'
+          '${d.month.toString().padLeft(2, '0')}-'
+          '${d.day.toString().padLeft(2, '0')}';
 
   Future<void> setEcfEnabled(EcfOwner owner, bool enabled) async {
     await _onboarding('set_ecf_enabled', owner, {'enabled': enabled});

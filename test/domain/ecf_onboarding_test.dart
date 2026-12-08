@@ -124,11 +124,43 @@ void main() {
     });
   });
 
+  group('dirección del local', () {
+    EcfOnboardingStatus status({String? local, String? fiscal, String? alanube}) =>
+        EcfOnboardingStatus.fromJson({
+          'business': {'id': 'b1', 'business_name': 'X', 'address': local},
+          'onboarding': {'rnc': '133788993', 'fiscal_address': fiscal},
+          'company': alanube == null ? null : {'id': '01M1', 'address': alanube},
+          'sequences': const [],
+        });
+
+    test('propone la fiscal y la de Alanube, sin repetir ni la actual', () {
+      expect(
+        status(fiscal: 'Av. Duarte 10', alanube: 'AV.  DUARTE 10').businessAddressSuggestions,
+        ['Av. Duarte 10'],
+      );
+      expect(
+        status(local: 'Av. Duarte 10', fiscal: 'av. duarte 10', alanube: 'Calle 5').businessAddressSuggestions,
+        ['Calle 5'],
+      );
+      expect(status().businessAddressSuggestions, isEmpty);
+    });
+  });
+
   group('secuencias', () {
     test('E31 sin vencimiento no sirve (DGII 145)', () {
       final q = EcfSequence.fromJson(_seq('E31', end: 100));
       expect(q.missingExpiration, isTrue);
       expect(q.isUsable, isFalse);
+    });
+
+    test('E33, E41 y E43 también exigen vencimiento', () {
+      for (final t in ['E33', 'E41', 'E43']) {
+        expect(
+          EcfSequence.fromJson(_seq(t, end: 100)).missingExpiration,
+          isTrue,
+          reason: t,
+        );
+      }
     });
 
     test('E32 sin vencimiento sí sirve', () {
@@ -342,6 +374,108 @@ void main() {
       expect(d.requestedAt, isNotNull);
       expect(d.contactName, 'Ana');
       expect(d.alreadyAuthorized, isFalse);
+    });
+  });
+  group('tramos en cola (mangospos 20261116_0007)', () {
+    EcfSequence seq(String id, String type, int start, int end, int current,
+            {bool active = true, DateTime? exp}) =>
+        EcfSequence(
+          id: id,
+          ncfType: type,
+          rangeStart: start,
+          rangeEnd: end,
+          currentNumber: current,
+          isActive: active,
+          expirationDate: exp,
+        );
+
+    test('la fila del tipo es el tramo en uso; la cola va detrás, número más bajo primero', () {
+      EcfQueuedTranche tr(String id, int start, int end) =>
+          EcfQueuedTranche(id: id, ncfType: 'E32', rangeStart: start, rangeEnd: end);
+      final byType = ecfTranchesByType(
+        [
+          seq('fila', 'E32', 1, 5000, 4990), // estilo POS: desde 1
+          seq('apagada', 'E31', 1, 10, 0, active: false),
+          seq('vencida', 'E34', 1, 10, 0, exp: DateTime(2020)),
+          seq('agotada', 'E33', 1, 10, 10),
+        ],
+        [tr('q2', 14001, 17000), tr('q1', 10001, 14000)],
+      );
+      final t = byType['E32']!;
+      expect([for (final x in t) x.state], [EcfTrancheState.inUse, EcfTrancheState.queued, EcfTrancheState.queued]);
+      expect([for (final x in t) x.queued?.id], [null, 'q1', 'q2']);
+      expect(t.first.sequence!.pendingStart, 4991);
+      expect(t[1].available, 4000);
+      expect(byType['E31']!.single.state, EcfTrancheState.inactive);
+      expect(byType['E34']!.single.state, EcfTrancheState.expired);
+      expect(byType['E33']!.single.state, EcfTrancheState.exhausted);
+    });
+
+    test('un tipo con solo cola (sin fila todavía) también se muestra', () {
+      final byType = ecfTranchesByType(const [], [
+        const EcfQueuedTranche(id: 'q', ncfType: 'E45', rangeStart: 1, rangeEnd: 50),
+      ]);
+      expect(byType['E45']!.single.state, EcfTrancheState.queued);
+    });
+
+    test('se acaba sin tramo en cola: avisa; con cola o con margen, no', () {
+      expect(ecfTypeRunningLow(ecfTranchesByType([seq('a', 'E34', 1, 100, 85)])['E34']!), isTrue);
+      expect(ecfTypeRunningLow(ecfTranchesByType([seq('a', 'E34', 1, 100, 50)])['E34']!), isFalse);
+      expect(
+        ecfTypeRunningLow(ecfTranchesByType(
+          [seq('a', 'E34', 1, 100, 95)],
+          [const EcfQueuedTranche(id: 'q', ncfType: 'E34', rangeStart: 101, rangeEnd: 200)],
+        )['E34']!),
+        isFalse,
+      );
+    });
+
+    test('proponer según consumo: suma exacta, mayor resto, iguales si nadie emitió', () {
+      expect(proposeEcfSplit(4000, [300, 100]), [3000, 1000]);
+      expect(proposeEcfSplit(10, [1, 1, 1]), [4, 3, 3]);
+      expect(proposeEcfSplit(10, [0, 0]), [5, 5]);
+      expect(proposeEcfSplit(0, [5, 5]), [0, 0]);
+      // Números grandes: sin perder precisión (en la web un int es double).
+      final big = proposeEcfSplit(9999999999, [987654, 123457, 1]);
+      expect(big.fold<int>(0, (t, x) => t + x), 9999999999);
+    });
+
+    test('tramos consecutivos desde el inicio; 0 = no lleva', () {
+      expect(ecfSplitRanges(10001, [3000, 0, 1000]), [
+        (start: 10001, end: 13000),
+        null,
+        (start: 13001, end: 14000),
+      ]);
+    });
+
+    test('resumen de la familia: sugerido = lo último autorizado + 1', () {
+      final o = EcfAuthorizationOverview.fromJson({
+        'rnc': '133788993',
+        'branches': [
+          {
+            'business_id': 'b1',
+            'name': 'LA COCINA — Agora',
+            'status': 'active',
+            'ecf_enabled': true,
+            'is_current': true,
+            'usage_30d': {'E32': 320},
+            'sequences': [
+              {'id': 's1', 'ncf_type': 'E32', 'serie': 'E', 'range_start': 1, 'range_end': 5000, 'current_number': 4000, 'is_active': true},
+            ],
+            'queued': [
+              {'id': 'q1', 'ncf_type': 'E32', 'range_start': 10001, 'range_end': 11000, 'expiration_date': '2027-12-31'},
+            ],
+          },
+        ],
+        'max_authorized': {'E32': 11000},
+      });
+      expect(o.suggestedStart('E32'), 11001);
+      expect(o.suggestedStart('E31'), isNull);
+      final b = o.branches.single;
+      expect(b.usageOf('E32'), 320);
+      expect(b.remainingOf('E32'), 1000);
+      expect(b.queuedOf('E32'), 1000);
+      expect(b.queued.single.expirationDate, DateTime(2027, 12, 31));
     });
   });
 }

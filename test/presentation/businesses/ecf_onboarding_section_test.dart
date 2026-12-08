@@ -36,7 +36,67 @@ class _FakeRepo extends EcfOnboardingRepository {
   final registrations = <Map<String, dynamic>>[];
   final certificateSaves = <Map<String, dynamic>>[];
   final testSetSends = <Map<String, dynamic>>[];
+  final addressSaves = <String>[];
   Object? certificateSaveError;
+  EcfAuthorizationOverview overview = EcfAuthorizationOverview.fromJson(const {'rnc': null, 'branches': []});
+  final splits = <Map<String, dynamic>>[];
+  final sequenceSaves = <Map<String, dynamic>>[];
+  final cancelled = <String>[];
+
+  @override
+  Future<void> cancelTranche(EcfOwner owner, String trancheId) async {
+    cancelled.add(trancheId);
+  }
+
+  @override
+  Future<EcfAuthorizationOverview> authorizationOverview(EcfOwner owner) async => overview;
+
+  @override
+  Future<EcfSplitResult> splitAuthorization({
+    required EcfOwner owner,
+    required String ncfType,
+    required int rangeStart,
+    required int rangeEnd,
+    required List<({String businessId, int quantity})> allocations,
+    DateTime? expirationDate,
+    String? authorizationNumber,
+  }) async {
+    splits.add({
+      'ncf_type': ncfType,
+      'range_start': rangeStart,
+      'range_end': rangeEnd,
+      'allocations': allocations,
+    });
+    final ranges = ecfSplitRanges(rangeStart, [for (final a in allocations) a.quantity]);
+    return EcfSplitResult.fromJson({
+      'created': [
+        for (var i = 0; i < allocations.length; i++)
+          if (ranges[i] != null)
+            {'name': allocations[i].businessId, 'range_start': ranges[i]!.start, 'range_end': ranges[i]!.end},
+      ],
+      'skipped': const [],
+      'unassigned': 0,
+    });
+  }
+
+  @override
+  Future<void> saveSequence({
+    required EcfOwner owner,
+    required String ncfType,
+    required int rangeStart,
+    required int rangeEnd,
+    DateTime? expirationDate,
+    String? authorizationNumber,
+    int? lastUsed,
+    String? sequenceId,
+  }) async {
+    sequenceSaves.add({'id': sequenceId, 'ncf_type': ncfType, 'range_start': rangeStart});
+  }
+
+  @override
+  Future<void> saveBusinessAddress(EcfOwner owner, String address) async {
+    addressSaves.add(address);
+  }
 
   @override
   Future<EcfCompany?> registerCompany({
@@ -127,11 +187,13 @@ Map<String, dynamic> _json({
   Map<String, dynamic>? settings,
   Map<String, dynamic>? company,
   Map<String, dynamic>? external,
+  String? businessAddress = 'Real Food Park',
+  List<Map<String, dynamic>> queued = const [],
 }) =>
     {
       'business': external != null
           ? null
-          : {'id': 'b1', 'business_name': 'Tropella Coffee', 'address': 'Real Food Park'},
+          : {'id': 'b1', 'business_name': 'Tropella Coffee', 'address': businessAddress},
       'external_request': external,
       'onboarding': onboarding,
       'fiscal': fiscal,
@@ -139,6 +201,7 @@ Map<String, dynamic> _json({
           ? null
           : {'rnc_matches': false, 'legal_name_matches': true},
       'sequences': sequences,
+      'queued_tranches': queued,
       'alanube_settings': settings,
       'company': company,
       'company_error': null,
@@ -556,6 +619,66 @@ void main() {
     expect(find.textContaining('Hay puntos en rojo'), findsOneWidget);
   });
 
+  testWidgets('sin dirección del local: se pone desde el panel y se vuelve a verificar', (tester) async {
+    final repo = await _pump(
+      tester,
+      _json(
+        onboarding: {
+          'rnc': '133788993',
+          'legal_name': 'GRUPO ESPAILLAT ZIMBRON SRL',
+          'fiscal_address': 'Av. Juan Pablo Duarte, Santiago',
+          'alanube_company_id': '01M1',
+        },
+        businessAddress: null,
+      ),
+      checks: [
+        {'key': 'address', 'level': 'fail', 'message': 'El negocio no tiene direccion. El emisor aborta sin ella.'},
+        {'key': 'rnc', 'level': 'ok', 'message': 'RNC coincide.'},
+      ],
+    );
+
+    await tester.tap(find.text('Verificar'));
+    await tester.pumpAndSettle();
+    // Solo el punto de la dirección trae arreglo.
+    expect(find.text('Poner dirección'), findsOneWidget);
+
+    await tester.tap(find.text('Poner dirección'));
+    await tester.pumpAndSettle();
+    // Arranca con la fiscal, que es la única conocida.
+    final field = find.widgetWithText(TextField, 'Dirección');
+    expect(tester.widget<TextField>(field).controller!.text, 'Av. Juan Pablo Duarte, Santiago');
+
+    await tester.enterText(field, '  Ágora Mall,  local 2-14\n Santiago ');
+    await tester.tap(find.widgetWithText(FilledButton, 'Guardar'));
+    await tester.pumpAndSettle();
+
+    expect(repo.addressSaves, ['Ágora Mall, local 2-14 Santiago']);
+    // Verificó, guardó y volvió a verificar solo.
+    expect(repo.provisions, [true, true]);
+  });
+
+  testWidgets('dirección: corta o vacía no se guarda', (tester) async {
+    final repo = await _pump(
+      tester,
+      _json(
+        onboarding: {'rnc': '133788993', 'legal_name': 'X', 'alanube_company_id': '01M1'},
+        businessAddress: null,
+      ),
+      checks: [
+        {'key': 'address', 'level': 'fail', 'message': 'El negocio no tiene direccion.'},
+      ],
+    );
+    await tester.tap(find.text('Verificar'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Poner dirección'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'Dirección'), 'C/1');
+    await tester.tap(find.widgetWithText(FilledButton, 'Guardar'));
+    await tester.pumpAndSettle();
+    expect(find.text('La dirección es demasiado corta.'), findsOneWidget);
+    expect(repo.addressSaves, isEmpty);
+  });
+
   testWidgets('activado: aparece el switch de modalidad', (tester) async {
     await _pump(
       tester,
@@ -927,5 +1050,93 @@ void main() {
     expect(shared.sharedWith, ['PIZZERIA — Centro']);
     final blocked = EcfCompany.fromJson({'id': '01M1', 'can_link': false});
     expect(blocked.takenByOtherThan(const EcfOwner.business('b2')), isTrue);
+  });
+  group('tramos en cola', () {
+    final linked = {
+      'rnc': '133788993',
+      'legal_name': 'GRUPO ESPAILLAT ZIMBRON SRL',
+      'fiscal_address': 'SANTIAGO',
+      'alanube_company_id': '01M1',
+      'company_linked_via': 'existing',
+    };
+    final rows = [
+      {'id': 's1', 'ncf_type': 'E32', 'serie': 'E', 'range_start': 1, 'range_end': 5000, 'current_number': 100, 'is_active': true},
+      {'id': 's3', 'ncf_type': 'E34', 'serie': 'E', 'range_start': 1, 'range_end': 100, 'current_number': 90, 'is_active': true},
+    ];
+    final cola = [
+      {'id': 'q1', 'ncf_type': 'E32', 'range_start': 10001, 'range_end': 14000, 'expiration_date': '2027-12-31'},
+    ];
+
+    testWidgets('muestra el tramo en uso, el de cola y avisa si se acaba sin cola', (tester) async {
+      await _pump(tester, _json(onboarding: linked, sequences: rows, queued: cola));
+
+      expect(find.text('En uso'), findsOneWidget);
+      expect(find.text('En cola'), findsOneWidget);
+      expect(find.textContaining('próximo 101'), findsOneWidget);
+      expect(find.textContaining('entra cuando se acabe el actual'), findsOneWidget);
+      expect(find.textContaining('E34: al tramo en uso le queda poco'), findsOneWidget);
+    });
+
+    testWidgets('corregir manda el id de la fila', (tester) async {
+      final repo = await _pump(tester, _json(onboarding: linked, sequences: rows, queued: cola));
+
+      // Orden: E32 en uso (s1), E32 en cola (sin «Corregir»), E34 (s3).
+      expect(find.byTooltip('Corregir'), findsNWidgets(2));
+      await tester.tap(find.byTooltip('Corregir').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Guardar'));
+      await tester.pumpAndSettle();
+
+      expect(repo.sequenceSaves.single['id'], 's1');
+    });
+
+    testWidgets('quitar de la cola pide confirmación', (tester) async {
+      final repo = await _pump(tester, _json(onboarding: linked, sequences: rows, queued: cola));
+
+      await tester.tap(find.byTooltip('Quitar de la cola'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('¿Quitar el tramo E32 10001–14000?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Quitar'));
+      await tester.pumpAndSettle();
+
+      expect(repo.cancelled, ['q1']);
+    });
+
+    testWidgets('repartir: propone según consumo y manda el reparto en orden', (tester) async {
+      // Solo E32: con un tipo que se acaba, el diálogo abre en ese tipo.
+      final repo = await _pump(tester, _json(onboarding: linked, sequences: [rows.first]));
+      repo.overview = EcfAuthorizationOverview.fromJson({
+        'rnc': '133788993',
+        'branches': [
+          {'business_id': 'b1', 'name': 'Agora', 'status': 'active', 'is_current': true, 'usage_30d': {'E32': 300}, 'sequences': const []},
+          {'business_id': 'b2', 'name': 'Centro', 'status': 'active', 'usage_30d': {'E32': 100}, 'sequences': const []},
+          {'business_id': 'b3', 'name': 'Norte', 'status': 'inactive', 'usage_30d': const {}, 'sequences': const []},
+        ],
+        'max_authorized': {'E32': 10000},
+      });
+
+      await tester.tap(find.text('Repartir autorización'));
+      await tester.pumpAndSettle();
+
+      expect(tester.widget<TextField>(find.byKey(const Key('split-from'))).controller!.text, '10001');
+      await tester.enterText(find.byKey(const Key('split-to')), '14000');
+      await tester.pumpAndSettle();
+
+      expect(find.text('→ E32 10001–13000'), findsOneWidget);
+      expect(find.text('→ E32 13001–14000'), findsOneWidget);
+
+      await tester.tap(find.text('Repartir'));
+      await tester.pumpAndSettle();
+
+      final sent = repo.splits.single;
+      expect(sent['range_start'], 10001);
+      expect(sent['range_end'], 14000);
+      expect(sent['allocations'], [
+        (businessId: 'b1', quantity: 3000),
+        (businessId: 'b2', quantity: 1000),
+        (businessId: 'b3', quantity: 0),
+      ]);
+      expect(find.textContaining('E32 repartido: b1 10001–13000 · b2 13001–14000'), findsOneWidget);
+    });
   });
 }

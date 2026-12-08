@@ -41,6 +41,7 @@ class EcfOnboardingStatus {
     required this.businessName,
     required this.environment,
     required this.sequences,
+    this.queuedTranches = const [],
     this.businessAddress,
     this.external,
     this.draft,
@@ -65,6 +66,21 @@ class EcfOnboardingStatus {
   /// negocio, fiscal, secuencias ni activación en esta base.
   final ExternalEcfRequest? external;
 
+  /// Direcciones ya conocidas para proponer como dirección del local: la
+  /// fiscal del borrador y la registrada en Alanube. Sin vacías, sin repetir
+  /// (ignorando mayúsculas y espacios) y sin la que el local ya tiene.
+  List<String> get businessAddressSuggestions {
+    String key(String v) => v.trim().replaceAll(RegExp(r'\s+'), ' ').toUpperCase();
+    final seen = <String>{
+      if ((businessAddress ?? '').trim().isNotEmpty) key(businessAddress!),
+    };
+    return [
+      for (final a in [draft?.fiscalAddress, company?.address])
+        if (a != null && a.trim().isNotEmpty && seen.add(key(a)))
+          a.trim().replaceAll(RegExp(r'\s+'), ' '),
+    ];
+  }
+
   bool get isExternal => external != null;
 
   /// `production | sandbox` — sale de ALANUBE_BASE_URL, global al servidor.
@@ -81,6 +97,10 @@ class EcfOnboardingStatus {
   final bool? legalNameInSync;
 
   final List<EcfSequence> sequences;
+
+  /// Tramos repartidos que esperan a que se acabe el que se usa
+  /// (mangospos 20261116_0007).
+  final List<EcfQueuedTranche> queuedTranches;
 
   /// `business_alanube_settings`: existe solo después de activar.
   final EcfAlanubeSettings? settings;
@@ -163,6 +183,7 @@ class EcfOnboardingStatus {
           .whereType<Map>()
           .map((e) => EcfSequence.fromJson(Map<String, dynamic>.from(e)))
           .toList(growable: false),
+      queuedTranches: EcfQueuedTranche.listFrom(json['queued_tranches']),
       settings: settings == null ? null : EcfAlanubeSettings.fromJson(settings),
       company: company == null ? null : EcfCompany.fromJson(company),
       companyError: json['company_error'] as String?,
@@ -327,10 +348,13 @@ class EcfSequence {
     required this.isActive,
     this.expirationDate,
     this.authorization,
+    this.serie,
   });
 
   final String id;
   final String ncfType;
+  /// `E` en la primera fila del tipo; `E-10001` en un tramo repartido.
+  final String? serie;
   final int rangeStart;
   final int rangeEnd;
   final int currentNumber;
@@ -339,8 +363,18 @@ class EcfSequence {
   final String? authorization;
 
   /// Tipos donde `emit-document` manda la fecha de vencimiento y la DGII la
-  /// valida (código 145 si falta).
-  static const typesRequiringExpiration = {'E31', 'E44', 'E45'};
+  /// valida (código 145 si falta). Espejo de TYPES_WITH_SEQUENCE_DUE_DATE en
+  /// `_shared/ecf-payload.ts` (mangospos).
+  static const typesRequiringExpiration = {
+    'E31', 'E33', 'E41', 'E43', 'E44', 'E45',
+  };
+
+  /// Próximo número que daría este tramo (`generate_ncf`).
+  int get pendingStart =>
+      currentNumber + 1 > rangeStart ? currentNumber + 1 : rangeStart;
+
+  /// Tamaño del tramo como está cargado (la POS guarda «desde 1»).
+  int get size => rangeEnd - rangeStart + 1;
 
   /// Números que quedan. La BD asigna `max(current_number + 1, range_start)`,
   /// así que un `current_number` por debajo del rango cuenta como no usado.
@@ -374,8 +408,299 @@ class EcfSequence {
       isActive: (json['is_active'] as bool?) ?? false,
       expirationDate: _date(json['expiration_date']),
       authorization: json['authorized_by'] as String?,
+      serie: json['serie'] as String?,
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// Tramos en cola (mangospos 20261116_0007)
+// ---------------------------------------------------------------------------
+
+/// Un tramo repartido que espera en cola: la caja lo toma solo cuando se
+/// acaba (o vence) el que usa.
+class EcfQueuedTranche {
+  const EcfQueuedTranche({
+    required this.id,
+    required this.ncfType,
+    required this.rangeStart,
+    required this.rangeEnd,
+    this.expirationDate,
+    this.authorization,
+  });
+
+  final String id;
+  final String ncfType;
+  final int rangeStart;
+  final int rangeEnd;
+  final DateTime? expirationDate;
+  final String? authorization;
+
+  int get size => rangeEnd - rangeStart + 1;
+
+  factory EcfQueuedTranche.fromJson(Map<String, dynamic> json) => EcfQueuedTranche(
+        id: json['id'] as String,
+        ncfType: json['ncf_type'] as String,
+        rangeStart: (json['range_start'] as num?)?.toInt() ?? 0,
+        rangeEnd: (json['range_end'] as num?)?.toInt() ?? 0,
+        expirationDate: _date(json['expiration_date']),
+        authorization: json['authorized_by'] as String?,
+      );
+
+  static List<EcfQueuedTranche> listFrom(Object? raw) => ((raw as List?) ?? const [])
+      .whereType<Map>()
+      .map((e) => EcfQueuedTranche.fromJson(Map<String, dynamic>.from(e)))
+      .toList(growable: false);
+}
+
+/// Cómo está un tramo para la caja.
+enum EcfTrancheState { inUse, queued, exhausted, expired, inactive }
+
+/// Una fila del tipo (el tramo en uso) o un tramo en cola, para mostrarlos juntos.
+class EcfTranche {
+  const EcfTranche.row(EcfSequence this.sequence, this.state) : queued = null;
+  const EcfTranche.inQueue(EcfQueuedTranche this.queued)
+      : sequence = null,
+        state = EcfTrancheState.queued;
+
+  final EcfSequence? sequence;
+  final EcfQueuedTranche? queued;
+  final EcfTrancheState state;
+
+  String get ncfType => sequence?.ncfType ?? queued!.ncfType;
+  int get rangeStart => sequence?.rangeStart ?? queued!.rangeStart;
+  int get rangeEnd => sequence?.rangeEnd ?? queued!.rangeEnd;
+  int get available => sequence?.available ?? queued!.size;
+  int get size => sequence?.size ?? queued!.size;
+  DateTime? get expirationDate => sequence?.expirationDate ?? queued?.expirationDate;
+  String? get authorization => sequence?.authorization ?? queued?.authorization;
+
+  String get label => switch (state) {
+        EcfTrancheState.inUse => 'En uso',
+        EcfTrancheState.queued => 'En cola',
+        EcfTrancheState.exhausted => 'Agotado',
+        EcfTrancheState.expired => 'Vencido',
+        EcfTrancheState.inactive => 'Inactivo',
+      };
+}
+
+/// Por tipo: las filas (la que la caja usa primero) y después la cola, en el
+/// orden en que la caja la va a tomar (número más bajo primero).
+Map<String, List<EcfTranche>> ecfTranchesByType(
+  Iterable<EcfSequence> sequences, [
+  Iterable<EcfQueuedTranche> queued = const [],
+]) {
+  final rows = <String, List<EcfSequence>>{};
+  final waiting = <String, List<EcfQueuedTranche>>{};
+  for (final q in sequences) {
+    (rows[q.ncfType] ??= []).add(q);
+  }
+  for (final t in queued) {
+    (waiting[t.ncfType] ??= []).add(t);
+  }
+  final types = {...rows.keys, ...waiting.keys}.toList()..sort();
+  return {
+    for (final t in types)
+      t: [
+        ..._rowStates(rows[t] ?? const []),
+        for (final w in [...?waiting[t]]..sort((a, b) => a.rangeStart.compareTo(b.rangeStart)))
+          EcfTranche.inQueue(w),
+      ],
+  };
+}
+
+List<EcfTranche> _rowStates(List<EcfSequence> rows) {
+  bool feeds(EcfSequence q) => q.isActive && q.available > 0 && !q.isExpired;
+  final sorted = [...rows]..sort((a, b) {
+      final fa = feeds(a), fb = feeds(b);
+      if (fa != fb) return fa ? -1 : 1;
+      return a.rangeStart.compareTo(b.rangeStart);
+    });
+  return [
+    for (final q in sorted)
+      EcfTranche.row(
+        q,
+        !q.isActive
+            ? EcfTrancheState.inactive
+            : q.isExpired
+                ? EcfTrancheState.expired
+                : q.available <= 0
+                    ? EcfTrancheState.exhausted
+                    : EcfTrancheState.inUse,
+      ),
+  ];
+}
+
+/// Al tramo en uso le queda 20 % o menos y no hay otro en cola: toca pedir
+/// más a la DGII y repartirlo antes de que la caja se frene.
+bool ecfTypeRunningLow(List<EcfTranche> tranches) {
+  final inUse = tranches.where((t) => t.state == EcfTrancheState.inUse).firstOrNull;
+  if (inUse == null) return false;
+  if (tranches.any((t) => t.state == EcfTrancheState.queued)) return false;
+  return inUse.available * 5 <= inUse.size;
+}
+
+/// Una sucursal del mismo RNC, con sus filas E y lo que emitió en 30 días.
+class EcfBranchSequences {
+  const EcfBranchSequences({
+    required this.businessId,
+    required this.name,
+    required this.isActive,
+    required this.ecfEnabled,
+    required this.isCurrent,
+    required this.usage30d,
+    required this.sequences,
+    this.queued = const [],
+  });
+
+  final String businessId;
+  final String name;
+  final bool isActive;
+  final bool ecfEnabled;
+  final bool isCurrent;
+  final Map<String, int> usage30d;
+  final List<EcfSequence> sequences;
+  final List<EcfQueuedTranche> queued;
+
+  int usageOf(String type) => usage30d[type] ?? 0;
+
+  /// Números ya repartidos que esperan en cola.
+  int queuedOf(String type) =>
+      queued.where((t) => t.ncfType == type).fold(0, (n, t) => n + t.size);
+
+  /// Números que la caja todavía puede usar de ese tipo (todos sus tramos).
+  int remainingOf(String type) => sequences
+      .where((q) => q.ncfType == type && q.isActive && !q.isExpired)
+      .fold(0, (t, q) => t + q.available);
+
+  factory EcfBranchSequences.fromJson(Map<String, dynamic> json) {
+    final usage = <String, int>{};
+    final raw = json['usage_30d'];
+    if (raw is Map) {
+      raw.forEach((k, v) => usage['$k'] = (v as num?)?.toInt() ?? 0);
+    }
+    return EcfBranchSequences(
+      businessId: json['business_id'] as String,
+      name: (json['name'] as String?) ?? '',
+      isActive: (json['status'] as String? ?? 'active') == 'active',
+      ecfEnabled: (json['ecf_enabled'] as bool?) ?? false,
+      isCurrent: (json['is_current'] as bool?) ?? false,
+      usage30d: usage,
+      sequences: ((json['sequences'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => EcfSequence.fromJson(Map<String, dynamic>.from(e)))
+          .toList(growable: false),
+      queued: EcfQueuedTranche.listFrom(json['queued']),
+    );
+  }
+}
+
+/// Lo que devuelve `authorization_overview`: la familia del RNC.
+class EcfAuthorizationOverview {
+  const EcfAuthorizationOverview({
+    required this.rnc,
+    required this.branches,
+    required this.maxAuthorized,
+  });
+
+  final String? rnc;
+  final List<EcfBranchSequences> branches;
+
+  /// Hasta dónde ha autorizado la DGII cada tipo a este RNC.
+  final Map<String, int> maxAuthorized;
+
+  /// Donde suele empezar la próxima autorización (la DGII decide).
+  int? suggestedStart(String type) {
+    final max = maxAuthorized[type];
+    return max == null ? null : max + 1;
+  }
+
+  factory EcfAuthorizationOverview.fromJson(Map<String, dynamic> json) {
+    final max = <String, int>{};
+    final raw = json['max_authorized'];
+    if (raw is Map) {
+      raw.forEach((k, v) => max['$k'] = (v as num?)?.toInt() ?? 0);
+    }
+    return EcfAuthorizationOverview(
+      rnc: json['rnc'] as String?,
+      branches: ((json['branches'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => EcfBranchSequences.fromJson(Map<String, dynamic>.from(e)))
+          .toList(growable: false),
+      maxAuthorized: max,
+    );
+  }
+}
+
+/// Reparte [total] números en proporción a [weights] (lo emitido en 30 días).
+/// Mayor resto: suma exacta, y las fracciones van a quien más le falta. Si
+/// nadie emitió nada, a partes iguales. BigInt: en la web un int es double y
+/// total × peso puede pasar de 2^53.
+List<int> proposeEcfSplit(int total, List<int> weights) {
+  if (total <= 0 || weights.isEmpty) return List.filled(weights.length, 0);
+  var w = [for (final x in weights) x < 0 ? 0 : x];
+  if (w.every((x) => x == 0)) w = List.filled(w.length, 1);
+  final sum = BigInt.from(w.fold<int>(0, (t, x) => t + x));
+  final big = BigInt.from(total);
+  final base = <int>[];
+  final rest = <BigInt>[];
+  for (final x in w) {
+    final scaled = big * BigInt.from(x);
+    base.add((scaled ~/ sum).toInt());
+    rest.add(scaled % sum);
+  }
+  var left = total - base.fold<int>(0, (t, x) => t + x);
+  final order = List.generate(w.length, (i) => i)
+    ..sort((a, b) {
+      final byRest = rest[b].compareTo(rest[a]);
+      return byRest != 0 ? byRest : a.compareTo(b);
+    });
+  for (final i in order) {
+    if (left == 0) break;
+    base[i] += 1;
+    left -= 1;
+  }
+  return base;
+}
+
+/// Tramos consecutivos desde [start] con esas cantidades (null si es 0).
+List<({int start, int end})?> ecfSplitRanges(int start, List<int> quantities) {
+  final out = <({int start, int end})?>[];
+  var cursor = start;
+  for (final q in quantities) {
+    if (q <= 0) {
+      out.add(null);
+      continue;
+    }
+    out.add((start: cursor, end: cursor + q - 1));
+    cursor += q;
+  }
+  return out;
+}
+
+/// Lo que respondió `split_authorization`.
+class EcfSplitResult {
+  const EcfSplitResult({required this.created, required this.skipped, required this.unassigned});
+
+  final List<({String name, int start, int end})> created;
+  final List<({String name, int start, int end})> skipped;
+  final int unassigned;
+
+  static List<({String name, int start, int end})> _parts(Object? raw) => [
+        for (final e in (raw as List?) ?? const [])
+          if (e is Map)
+            (
+              name: '${e['name'] ?? ''}',
+              start: (e['range_start'] as num?)?.toInt() ?? 0,
+              end: (e['range_end'] as num?)?.toInt() ?? 0,
+            ),
+      ];
+
+  factory EcfSplitResult.fromJson(Map<String, dynamic> json) => EcfSplitResult(
+        created: _parts(json['created']),
+        skipped: _parts(json['skipped']),
+        unassigned: (json['unassigned'] as num?)?.toInt() ?? 0,
+      );
 }
 
 class EcfAlanubeSettings {

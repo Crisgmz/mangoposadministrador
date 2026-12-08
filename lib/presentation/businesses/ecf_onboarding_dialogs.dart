@@ -14,7 +14,10 @@ import '../../domain/models/ecf_onboarding.dart';
 const ecfTypeLabels = <String, String>{
   'E31': 'E31 · Crédito fiscal',
   'E32': 'E32 · Consumo',
+  'E33': 'E33 · Nota de débito',
   'E34': 'E34 · Nota de crédito',
+  'E41': 'E41 · Compras',
+  'E43': 'E43 · Gastos menores',
   'E44': 'E44 · Regímenes especiales',
   'E45': 'E45 · Gubernamental',
 };
@@ -162,6 +165,139 @@ class _EcfTaxpayerDialogState extends State<EcfTaxpayerDialog> {
                 maxLength: 80,
                 decoration: const InputDecoration(labelText: 'Correo'),
               ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                EcfNote(color: AppColors.destructive, text: _error!),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancelar'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('Guardar')),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dirección del local
+// ---------------------------------------------------------------------------
+
+/// Dirección del local (`businesses.address`). Devuelve el texto limpio o null
+/// si se cancela. El servidor valida igual (5 a 100 caracteres).
+class EcfBusinessAddressDialog extends StatefulWidget {
+  const EcfBusinessAddressDialog({
+    required this.businessName,
+    this.current,
+    this.suggestions = const [],
+    super.key,
+  });
+
+  final String businessName;
+  final String? current;
+
+  /// Otras direcciones conocidas (fiscal, la de Alanube) para usar con un toque.
+  final List<String> suggestions;
+
+  static const maxLength = 100;
+
+  /// Espacios y saltos de línea colapsados.
+  static String clean(String raw) =>
+      raw.replaceAll(RegExp(r'[\u0000-\u001f\u007f]+'), ' ').trim().replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Motivo por el que [raw] no sirve, o null.
+  static String? problem(String raw) {
+    final v = clean(raw);
+    if (v.isEmpty) return 'Escribe la dirección del local.';
+    if (v.length < 5) return 'La dirección es demasiado corta.';
+    if (v.length > maxLength) return 'Máximo $maxLength caracteres (Alanube recorta el resto).';
+    return null;
+  }
+
+  @override
+  State<EcfBusinessAddressDialog> createState() => _EcfBusinessAddressDialogState();
+}
+
+class _EcfBusinessAddressDialogState extends State<EcfBusinessAddressDialog> {
+  late final _address = TextEditingController(
+    text: (widget.current ?? '').trim().isNotEmpty
+        ? widget.current!.trim()
+        : (widget.suggestions.isEmpty ? '' : widget.suggestions.first),
+  );
+  String? _error;
+
+  @override
+  void dispose() {
+    _address.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final problem = EcfBusinessAddressDialog.problem(_address.text);
+    if (problem != null) {
+      setState(() => _error = problem);
+      return;
+    }
+    Navigator.pop(context, EcfBusinessAddressDialog.clean(_address.text));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Dirección del local'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              EcfNote(
+                color: AppColors.mutedForeground,
+                text: 'Es la dirección de ${widget.businessName}: va como dirección '
+                    'del emisor en cada comprobante electrónico y sale en el '
+                    'ticket de la POS. Sin ella no se puede emitir.',
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _address,
+                autofocus: true,
+                maxLength: EcfBusinessAddressDialog.maxLength,
+                maxLines: 2,
+                minLines: 1,
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+                onSubmitted: (_) => _submit(),
+                decoration: const InputDecoration(labelText: 'Dirección'),
+              ),
+              if (widget.suggestions.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                const Text(
+                  'Usar una que ya está registrada:',
+                  style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final s in widget.suggestions)
+                      ActionChip(
+                        label: Text(s, style: const TextStyle(fontSize: 12)),
+                        onPressed: () => setState(() {
+                          _address.text = s;
+                          _error = null;
+                        }),
+                      ),
+                  ],
+                ),
+              ],
               if (_error != null) ...[
                 const SizedBox(height: 8),
                 EcfNote(color: AppColors.destructive, text: _error!),
@@ -843,6 +979,386 @@ class _EcfSequenceDialogState extends State<EcfSequenceDialog> {
           child: const Text('Cancelar'),
         ),
         FilledButton(onPressed: _submit, child: const Text('Guardar')),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Repartir una autorización entre sucursales del mismo RNC
+// ---------------------------------------------------------------------------
+
+class EcfSplitInput {
+  const EcfSplitInput({
+    required this.ncfType,
+    required this.rangeStart,
+    required this.rangeEnd,
+    required this.allocations,
+    this.expirationDate,
+    this.authorizationNumber,
+  });
+
+  final String ncfType;
+  final int rangeStart;
+  final int rangeEnd;
+  final DateTime? expirationDate;
+  final String? authorizationNumber;
+
+  /// En el orden de la lista: la primera recibe el principio del rango.
+  final List<({String businessId, int quantity})> allocations;
+}
+
+/// «E32 repartido: Agora 10001–14000 · Centro 14001–17000 · 40 sin asignar.»
+String ecfSplitSummary(String type, EcfSplitResult r) {
+  if (r.created.isEmpty && r.skipped.isNotEmpty) return '$type: ese reparto ya estaba hecho.';
+  final parts = [for (final c in r.created) '${c.name} ${c.start}–${c.end}'];
+  return '$type repartido: ${parts.join(' · ')}'
+      '${r.unassigned > 0 ? ' · ${r.unassigned} sin asignar' : ''}.';
+}
+
+/// La DGII autoriza por RNC: el rango nuevo se reparte entre las sucursales y
+/// a cada una le queda un tramo en cola, que la caja usa sola cuando se le
+/// acaba el actual (mangospos 20261116_0007).
+class EcfSplitAuthorizationDialog extends StatefulWidget {
+  const EcfSplitAuthorizationDialog({required this.overview, this.initialType = 'E32', super.key});
+
+  final EcfAuthorizationOverview overview;
+  final String initialType;
+
+  @override
+  State<EcfSplitAuthorizationDialog> createState() => _EcfSplitAuthorizationDialogState();
+}
+
+class _EcfSplitAuthorizationDialogState extends State<EcfSplitAuthorizationDialog> {
+  late String _type = ecfTypeLabels.containsKey(widget.initialType) ? widget.initialType : 'E32';
+  final _start = TextEditingController();
+  final _end = TextEditingController();
+  final _auth = TextEditingController();
+  late final List<TextEditingController> _qty = [
+    for (final _ in widget.overview.branches) TextEditingController(),
+  ];
+  DateTime? _expiration;
+  bool _startTouched = false;
+  bool _qtyTouched = false;
+  String? _error;
+
+  List<EcfBranchSequences> get _branches => widget.overview.branches;
+
+  bool get _requiresExpiration => EcfSequence.typesRequiringExpiration.contains(_type);
+
+  int? get _from => int.tryParse(_start.text.trim());
+  int? get _to => int.tryParse(_end.text.trim());
+
+  int get _total {
+    final a = _from, b = _to;
+    return a == null || b == null || b < a ? 0 : b - a + 1;
+  }
+
+  List<int> get _quantities => [for (final c in _qty) int.tryParse(c.text.trim()) ?? 0];
+
+  @override
+  void initState() {
+    super.initState();
+    _suggestStart();
+  }
+
+  @override
+  void dispose() {
+    for (final c in [_start, _end, _auth, ..._qty]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _suggestStart() {
+    if (_startTouched) return;
+    final s = widget.overview.suggestedStart(_type);
+    _start.text = s == null ? '' : '$s';
+  }
+
+  /// Según lo que emitió cada sucursal activa en 30 días; las inactivas, 0.
+  void _propose() {
+    final active = [for (final b in _branches) b.isActive];
+    final weights = [
+      for (var i = 0; i < _branches.length; i++)
+        if (active[i]) _branches[i].usageOf(_type),
+    ];
+    final proposal = proposeEcfSplit(_total, weights);
+    var k = 0;
+    for (var i = 0; i < _branches.length; i++) {
+      _qty[i].text = active[i] ? '${proposal[k++]}' : '0';
+    }
+    _qtyTouched = false;
+  }
+
+  void _onRangeChanged() {
+    setState(() {
+      if (!_qtyTouched) _propose();
+      _error = null;
+    });
+  }
+
+  Future<void> _pickDate() async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final current = _expiration;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: current == null
+          ? DateTime(now.year + 1, 12, 31)
+          : current.isBefore(today)
+              ? today
+              : current,
+      firstDate: today,
+      lastDate: DateTime(now.year + 10),
+    );
+    if (picked != null) setState(() => _expiration = picked);
+  }
+
+  void _submit() {
+    final from = _from, to = _to;
+    final qty = _quantities;
+    final sum = qty.fold<int>(0, (t, q) => t + q);
+    String? error;
+    if (from == null || from < 1) {
+      error = 'El rango tiene que empezar en 1 o más.';
+    } else if (to == null || to < from) {
+      error = 'El «hasta» tiene que ser mayor o igual al «desde».';
+    } else if (_requiresExpiration && _expiration == null) {
+      error = '$_type exige la fecha de vencimiento de la autorización '
+          '(sin ella la DGII rechaza con el código 145).';
+    } else if (sum == 0) {
+      error = 'Ponle números a por lo menos una sucursal.';
+    } else if (sum > _total) {
+      error = 'El reparto suma $sum y el rango tiene $_total números.';
+    }
+    if (error != null) {
+      setState(() => _error = error);
+      return;
+    }
+    final auth = _auth.text.trim();
+    Navigator.pop(
+      context,
+      EcfSplitInput(
+        ncfType: _type,
+        rangeStart: from!,
+        rangeEnd: to!,
+        expirationDate: _expiration,
+        authorizationNumber: auth.isEmpty ? null : auth,
+        allocations: [
+          for (var i = 0; i < _branches.length; i++)
+            (businessId: _branches[i].businessId, quantity: qty[i]),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final df = DateFormat('d MMM yyyy', 'es');
+    final nf = NumberFormat.decimalPattern('es');
+    if (widget.overview.rnc == null || _branches.isEmpty) {
+      return AlertDialog(
+        title: const Text('Repartir autorización'),
+        content: const Text('El negocio no tiene RNC en su configuración fiscal.'),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cerrar'))],
+      );
+    }
+    final qty = _quantities;
+    final ranges = _from == null ? <({int start, int end})?>[] : ecfSplitRanges(_from!, qty);
+    final sum = qty.fold<int>(0, (t, q) => t + q);
+    final left = _total - sum;
+    return AlertDialog(
+      title: Text('Repartir autorización · RNC ${widget.overview.rnc}'),
+      content: SizedBox(
+        width: 560,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              EcfNote(
+                color: AppColors.mutedForeground,
+                text: _branches.length > 1
+                    ? 'Copia el rango del PDF de la DGII. Cada sucursal recibe su tramo, '
+                        'en cola: la caja lo usa sola cuando se le acaba el actual.'
+                    : 'Copia el rango del PDF de la DGII. Queda en cola: la caja lo usa '
+                        'sola cuando se acaba el actual.',
+              ),
+              const SizedBox(height: 14),
+              DropdownButtonFormField<String>(
+                initialValue: _type,
+                decoration: const InputDecoration(labelText: 'Tipo'),
+                items: [
+                  for (final e in ecfTypeLabels.entries)
+                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+                ],
+                onChanged: (v) {
+                  if (v == null) return;
+                  _type = v;
+                  _suggestStart();
+                  _onRangeChanged();
+                },
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('split-from'),
+                      controller: _start,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: InputDecoration(
+                        labelText: 'Desde',
+                        helperText: widget.overview.suggestedStart(_type) == null
+                            ? null
+                            : 'Lo último autorizado llega a '
+                                '${widget.overview.maxAuthorized[_type]}',
+                      ),
+                      onChanged: (_) {
+                        _startTouched = true;
+                        _onRangeChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      key: const Key('split-to'),
+                      controller: _end,
+                      autofocus: true,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: const InputDecoration(labelText: 'Hasta'),
+                      onChanged: (_) => _onRangeChanged(),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _expiration != null
+                          ? 'Vence: ${df.format(_expiration!)}'
+                          : _requiresExpiration
+                              ? 'Vence: falta (obligatoria)'
+                              : 'Vence: N/A',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: _expiration == null && _requiresExpiration
+                            ? AppColors.destructive
+                            : AppColors.foreground,
+                      ),
+                    ),
+                  ),
+                  if (_expiration != null && !_requiresExpiration)
+                    TextButton(
+                      onPressed: () => setState(() => _expiration = null),
+                      child: const Text('Quitar'),
+                    ),
+                  OutlinedButton(onPressed: _pickDate, child: const Text('Elegir fecha')),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _auth,
+                decoration: const InputDecoration(labelText: 'Número de autorización (opcional)'),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Reparto', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                  ),
+                  TextButton(
+                    onPressed: _total == 0 ? null : () => setState(_propose),
+                    child: const Text('Proponer según consumo'),
+                  ),
+                ],
+              ),
+              for (var i = 0; i < _branches.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${_branches[i].name}${_branches[i].isCurrent ? ' (este)' : ''}'
+                              '${_branches[i].isActive ? '' : ' · inactiva'}',
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                            ),
+                            Text(
+                              'Emitió ${nf.format(_branches[i].usageOf(_type))} en 30 días · '
+                              'le quedan ${nf.format(_branches[i].remainingOf(_type))}'
+                              '${_branches[i].queuedOf(_type) > 0 ? ' (+${nf.format(_branches[i].queuedOf(_type))} en cola)' : ''}',
+                              style: const TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+                            ),
+                            if (i < ranges.length && ranges[i] != null)
+                              Text(
+                                '→ $_type ${ranges[i]!.start}–${ranges[i]!.end}',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        width: 120,
+                        child: TextField(
+                          key: Key('split-qty-$i'),
+                          controller: _qty[i],
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                          decoration: const InputDecoration(labelText: 'Cantidad', isDense: true),
+                          onChanged: (_) => setState(() {
+                            _qtyTouched = true;
+                            _error = null;
+                          }),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 4),
+              Text(
+                'Autorizados ${nf.format(_total)} · repartidos ${nf.format(sum)}'
+                '${left > 0 ? ' · sin asignar ${nf.format(left)}' : ''}',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: left < 0
+                      ? AppColors.destructive
+                      : left > 0
+                          ? AppColors.warning
+                          : AppColors.foreground,
+                ),
+              ),
+              if (left > 0 && sum > 0)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Lo que quede sin asignar se puede repartir después con el rango que sobra.',
+                    style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+                  ),
+                ),
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                EcfNote(color: AppColors.destructive, text: _error!),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
+        FilledButton(onPressed: _submit, child: const Text('Repartir')),
       ],
     );
   }

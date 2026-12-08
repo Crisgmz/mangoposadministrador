@@ -216,6 +216,26 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
     );
   }
 
+  /// Dirección del local desde el panel. Al guardar se vuelve a verificar,
+  /// para que el punto en rojo se vea resuelto sin otro clic.
+  Future<void> _editBusinessAddress(EcfOnboardingStatus s) async {
+    final address = await showDialog<String>(
+      context: context,
+      builder: (_) => EcfBusinessAddressDialog(
+        businessName: s.businessName,
+        current: s.businessAddress,
+        suggestions: s.businessAddressSuggestions,
+      ),
+    );
+    if (address == null || !mounted) return;
+    final ok = await _run(
+      'Guardando dirección…',
+      () => _repo.saveBusinessAddress(widget.owner, address),
+      success: 'Dirección del local guardada.',
+    );
+    if (ok && mounted && s.companyId != null) await _verify(s);
+  }
+
   Future<void> _syncFiscal(EcfOnboardingStatus s) async {
     final ok = await _confirm(
       title: 'Copiar a la POS',
@@ -335,9 +355,46 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
         expirationDate: input.expirationDate,
         authorizationNumber: input.authorizationNumber,
         lastUsed: input.lastUsed,
+        sequenceId: existing?.id,
       ),
       success: 'Secuencia ${input.ncfType} guardada.',
     );
+  }
+
+  /// Reparte una autorización nueva de la DGII entre las sucursales del RNC:
+  /// a cada una le queda un tramo en cola (mangospos 20261116_0007).
+  Future<void> _splitAuthorization([String? initialType]) async {
+    EcfAuthorizationOverview? overview;
+    final loaded = await _run(
+      'Leyendo sucursales…',
+      () async => overview = await _repo.authorizationOverview(widget.owner),
+      refresh: false,
+    );
+    if (!loaded || !mounted || overview == null) return;
+    final input = await showDialog<EcfSplitInput>(
+      context: context,
+      builder: (_) => EcfSplitAuthorizationDialog(
+        overview: overview!,
+        initialType: initialType ?? 'E32',
+      ),
+    );
+    if (input == null || !mounted) return;
+    EcfSplitResult? result;
+    final ok = await _run(
+      'Repartiendo…',
+      () async => result = await _repo.splitAuthorization(
+        owner: widget.owner,
+        ncfType: input.ncfType,
+        rangeStart: input.rangeStart,
+        rangeEnd: input.rangeEnd,
+        expirationDate: input.expirationDate,
+        authorizationNumber: input.authorizationNumber,
+        allocations: input.allocations,
+      ),
+    );
+    final r = result;
+    if (!ok || r == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ecfSplitSummary(input.ncfType, r))));
   }
 
   Future<void> _verify(EcfOnboardingStatus s) async {
@@ -1392,7 +1449,9 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
 
   Widget _sequencesStep(EcfOnboardingStatus s, bool locked) {
     final df = DateFormat('d MMM yyyy', 'es');
-    final types = s.sequences.map((e) => e.ncfType).toSet();
+    final byType = ecfTranchesByType(s.sequences, s.queuedTranches);
+    final types = byType.keys.toSet();
+    final low = [for (final e in byType.entries) if (ecfTypeRunningLow(e.value)) e.key];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1402,49 +1461,17 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
             style: TextStyle(fontSize: 12.5, color: AppColors.mutedForeground),
           )
         else
-          for (final q in s.sequences)
-            Container(
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                border: Border.all(
-                  color: q.isUsable ? AppColors.border : AppColors.destructive.withValues(alpha: 0.4),
-                ),
-                borderRadius: BorderRadius.circular(9),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          ecfTypeLabels[q.ncfType] ?? q.ncfType,
-                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '${q.rangeStart}–${q.rangeEnd} · quedan ${q.available}'
-                          ' · ${q.expirationDate != null ? 'vence ${df.format(q.expirationDate!)}' : q.missingExpiration ? 'FALTA vencimiento' : 'vence N/A'}'
-                          '${q.authorization != null ? ' · aut. ${q.authorization}' : ''}'
-                          '${q.isActive ? '' : ' · inactiva'}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: q.isUsable ? AppColors.mutedForeground : AppColors.destructive,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Corregir',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: locked ? null : () => _editSequence(s, q),
-                    icon: const Icon(HugeIcons.strokeRoundedEdit02, size: 14),
-                  ),
-                ],
-              ),
-            ),
+          for (final e in byType.entries)
+            for (final t in e.value)
+              _trancheRow(t, multiple: e.value.length > 1, df: df, locked: locked, status: s),
+        if (low.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          EcfNote(
+            color: AppColors.warning,
+            text: '${low.join(', ')}: al tramo en uso le queda poco y no hay otro en cola. '
+                'Pide más a la DGII y usa «Repartir autorización» antes de que la caja se frene.',
+          ),
+        ],
         if (!types.contains('E32') || !types.contains('E34')) ...[
           const SizedBox(height: 4),
           EcfNote(
@@ -1457,15 +1484,136 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
           ),
         ],
         const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton.icon(
-            onPressed: locked ? null : () => _editSequence(s),
-            icon: const Icon(HugeIcons.strokeRoundedAdd01, size: 14),
-            label: const Text('Cargar secuencia'),
-          ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: locked ? null : () => _editSequence(s),
+              icon: const Icon(HugeIcons.strokeRoundedAdd01, size: 14),
+              label: const Text('Cargar secuencia'),
+            ),
+            OutlinedButton.icon(
+              key: const Key('split-authorization'),
+              onPressed: locked || s.sequences.isEmpty
+                  ? null
+                  : () => _splitAuthorization(low.isNotEmpty ? low.first : null),
+              icon: const Icon(HugeIcons.strokeRoundedGitFork, size: 14),
+              label: const Text('Repartir autorización'),
+            ),
+          ],
         ),
       ],
+    );
+  }
+
+  Widget _trancheRow(
+    EcfTranche t, {
+    required bool multiple,
+    required DateFormat df,
+    required bool locked,
+    required EcfOnboardingStatus status,
+  }) {
+    final q = t.sequence;
+    final queued = t.queued;
+    final bad = q != null && !q.isUsable && t.state != EcfTrancheState.exhausted;
+    final stateColor = switch (t.state) {
+      EcfTrancheState.inUse => AppColors.success,
+      EcfTrancheState.queued => AppColors.accent,
+      _ => AppColors.mutedForeground,
+    };
+    final exp = t.expirationDate;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        border: Border.all(
+          color: bad ? AppColors.destructive.withValues(alpha: 0.4) : AppColors.border,
+        ),
+        borderRadius: BorderRadius.circular(9),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        ecfTypeLabels[t.ncfType] ?? t.ncfType,
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    if (multiple || t.state != EcfTrancheState.inUse) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        t.label,
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: stateColor),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  queued != null
+                      ? '${t.rangeStart}–${t.rangeEnd} · ${t.size} números'
+                          ' · ${exp != null ? 'vence ${df.format(exp)}' : 'vence N/A'}'
+                          '${t.authorization != null ? ' · aut. ${t.authorization}' : ''}'
+                          ' · entra cuando se acabe el actual'
+                      : '${t.rangeStart}–${t.rangeEnd} · quedan ${t.available}'
+                          '${t.state == EcfTrancheState.inUse ? ' · próximo ${q!.pendingStart}' : ''}'
+                          ' · ${exp != null ? 'vence ${df.format(exp)}' : q!.missingExpiration ? 'FALTA vencimiento' : 'vence N/A'}'
+                          '${t.authorization != null ? ' · aut. ${t.authorization}' : ''}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: bad ? AppColors.destructive : AppColors.mutedForeground,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (q != null)
+            IconButton(
+              tooltip: 'Corregir',
+              visualDensity: VisualDensity.compact,
+              onPressed: locked ? null : () => _editSequence(status, q),
+              icon: const Icon(HugeIcons.strokeRoundedEdit02, size: 14),
+            )
+          else
+            IconButton(
+              tooltip: 'Quitar de la cola',
+              visualDensity: VisualDensity.compact,
+              onPressed: locked ? null : () => _cancelTranche(queued!),
+              icon: const Icon(HugeIcons.strokeRoundedDelete02, size: 14),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _cancelTranche(EcfQueuedTranche t) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Quitar de la cola'),
+        content: Text(
+          '¿Quitar el tramo ${t.ncfType} ${t.rangeStart}–${t.rangeEnd}? '
+          'La caja ya no lo va a usar. Sirve para corregir un rango mal copiado; '
+          'después se puede volver a repartir.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Quitar')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _run(
+      'Quitando tramo…',
+      () => _repo.cancelTranche(widget.owner, t.id),
+      success: 'Tramo ${t.ncfType} ${t.rangeStart}–${t.rangeEnd} quitado de la cola.',
     );
   }
 
@@ -1489,7 +1637,16 @@ class _EcfOnboardingSectionState extends ConsumerState<EcfOnboardingSection> {
           ),
         if (pre != null) ...[
           const SizedBox(height: 6),
-          for (final c in pre.checks) _CheckRow(check: c),
+          for (final c in pre.checks)
+            _CheckRow(
+              check: c,
+              // La dirección del local se corrige aquí mismo: antes solo se
+              // podía desde la POS.
+              onFix: c.key == 'address' && (c.isFail || c.isWarn) && !s.isExternal && !locked
+                  ? () => _editBusinessAddress(s)
+                  : null,
+              fixLabel: c.isFail ? 'Poner dirección' : 'Cambiar dirección',
+            ),
           const SizedBox(height: 6),
           if (pre.hasFailures)
             const EcfNote(
@@ -1725,9 +1882,13 @@ class _SubStep extends StatelessWidget {
 }
 
 class _CheckRow extends StatelessWidget {
-  const _CheckRow({required this.check});
+  const _CheckRow({required this.check, this.onFix, this.fixLabel = 'Corregir'});
 
   final EcfCheck check;
+
+  /// Arreglo del punto desde el panel, cuando lo hay.
+  final VoidCallback? onFix;
+  final String fixLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -1749,6 +1910,19 @@ class _CheckRow extends StatelessWidget {
               style: const TextStyle(fontSize: 12.5, height: 1.35, color: AppColors.foreground),
             ),
           ),
+          if (onFix != null) ...[
+            const SizedBox(width: 8),
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                foregroundColor: check.isFail ? AppColors.destructive : AppColors.warning,
+              ),
+              onPressed: onFix,
+              icon: const Icon(HugeIcons.strokeRoundedEdit02, size: 14),
+              label: Text(fixLabel, style: const TextStyle(fontSize: 12.5)),
+            ),
+          ],
         ],
       ),
     );
