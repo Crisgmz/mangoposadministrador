@@ -15,7 +15,8 @@ import '../../domain/models/subscription_billing.dart';
 /// Muestra la membresía ancla (`memberships.is_billing_anchor`) con su
 /// `billing_status`, fechas de trial/cobro y tarjeta Azul, y permite al
 /// operador quitar el trial, pasar a producción (estado `active`, elegible
-/// para el cron de cobro automático), mover fechas y resetear intentos.
+/// para el cron de cobro automático), mover fechas, resetear intentos y
+/// pausar el cobro de un cliente que todavía paga en el sistema anterior.
 class SubscriptionBillingSection extends ConsumerWidget {
   const SubscriptionBillingSection({
     required this.businessId,
@@ -122,6 +123,18 @@ class SubscriptionBillingSection extends ConsumerWidget {
           icon: const Icon(HugeIcons.strokeRoundedRefresh, size: 14),
           label: const Text('Reactivar'),
         ),
+      if (billing.autoChargePaused)
+        FilledButton.icon(
+          onPressed: () => _setPause(context, ref, billing),
+          icon: const Icon(HugeIcons.strokeRoundedPlay, size: 14),
+          label: const Text('Reanudar cobro'),
+        )
+      else
+        OutlinedButton.icon(
+          onPressed: () => _setPause(context, ref, billing),
+          icon: const Icon(HugeIcons.strokeRoundedPause, size: 14),
+          label: const Text('Pausar cobro'),
+        ),
       // Sin plan no hay contra qué comparar el precio: el servidor lo rechaza,
       // así que ni se ofrece.
       if (billing.planCode != null)
@@ -189,6 +202,48 @@ class SubscriptionBillingSection extends ConsumerWidget {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Suscripción de $businessName actualizada.')),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error: $e')),
+      );
+    }
+  }
+
+  Future<void> _setPause(
+    BuildContext context,
+    WidgetRef ref,
+    SubscriptionBilling billing,
+  ) async {
+    final result = await showDialog<AutoChargePauseResult>(
+      context: context,
+      builder: (_) => AutoChargePauseDialog(
+        businessName: businessName,
+        billing: billing,
+      ),
+    );
+    if (result == null || !context.mounted) return;
+    final pause = !billing.autoChargePaused;
+    try {
+      await ref.read(subscriptionBillingRepositoryProvider).setAutoChargePause(
+            businessId: businessId,
+            paused: pause,
+            reason: result.reason,
+            nextBillingDate: result.nextBillingDate,
+          );
+      ref.invalidate(subscriptionBillingProvider(businessId));
+      ref.invalidate(billingMatrixProvider);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            pause
+                ? 'Cobro automático de $businessName en pausa.'
+                : 'Cobro automático de $businessName reanudado: '
+                    'próximo cobro el ${_fmtDate(result.nextBillingDate)}.',
+          ),
+        ),
       );
     } catch (e) {
       if (!context.mounted) return;
@@ -421,6 +476,15 @@ class _BillingCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 14),
+          if (billing.autoChargePaused) ...[
+            _row(
+              'Cobro pausado desde',
+              _fmtDate(billing.autoChargePausedAt),
+              highlight: true,
+            ),
+            if (billing.autoChargePauseReason != null)
+              _row('Motivo de la pausa', billing.autoChargePauseReason!),
+          ],
           _row(
             'Trial termina',
             billing.trialEndsAt == null
@@ -1312,6 +1376,173 @@ class _PriceOverrideDialogState extends State<PriceOverrideDialog> {
                   )
               : null,
           child: const Text('Guardar'),
+        ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pausar / reanudar el cobro automático
+// ---------------------------------------------------------------------------
+
+class AutoChargePauseResult {
+  const AutoChargePauseResult({required this.reason, this.nextBillingDate});
+
+  final String reason;
+
+  /// Solo al reanudar: fecha del próximo cobro (hoy o después).
+  final DateTime? nextBillingDate;
+}
+
+/// Pausa el cobro automático de un cliente que todavía paga en el sistema
+/// anterior (migración), o lo reanuda eligiendo cuándo se le cobra.
+///
+/// Reanudar pide la fecha a propósito: con el próximo cobro en el pasado, el
+/// cron cobraría al otro día el mes que el cliente ya pagó en el otro sistema.
+class AutoChargePauseDialog extends StatefulWidget {
+  const AutoChargePauseDialog({
+    required this.businessName,
+    required this.billing,
+    super.key,
+  });
+
+  final String businessName;
+  final SubscriptionBilling billing;
+
+  @override
+  State<AutoChargePauseDialog> createState() => _AutoChargePauseDialogState();
+}
+
+class _AutoChargePauseDialogState extends State<AutoChargePauseDialog> {
+  final _reasonController = TextEditingController();
+  DateTime? _nextDate;
+
+  bool get _resuming => widget.billing.autoChargePaused;
+
+  @override
+  void initState() {
+    super.initState();
+    final next = widget.billing.nextBillingDate;
+    if (_resuming && next != null && !_beforeToday(next)) _nextDate = next;
+  }
+
+  @override
+  void dispose() {
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  static bool _beforeToday(DateTime d) {
+    final now = DateTime.now();
+    return DateTime(d.year, d.month, d.day)
+        .isBefore(DateTime(now.year, now.month, now.day));
+  }
+
+  String? get _dateError {
+    if (!_resuming) return null;
+    final d = _nextDate;
+    if (d == null) return 'Elige la fecha del próximo cobro';
+    if (_beforeToday(d)) return 'No puede ser antes de hoy';
+    return null;
+  }
+
+  bool get _canSave =>
+      _reasonController.text.trim().isNotEmpty && _dateError == null;
+
+  @override
+  Widget build(BuildContext context) {
+    final info = _resuming
+        ? 'En pausa desde el ${_fmtDate(widget.billing.autoChargePausedAt)}.\n'
+            'Elige cuándo se le cobra la primera mensualidad aquí: el día '
+            'después de lo último que pagó en el sistema anterior.'
+        : 'Ni el cobro automático ni "Pagar sistema" le cobran la mensualidad '
+            'a la tarjeta mientras esté en pausa. La tarjeta queda guardada y '
+            'el negocio sigue usando el POS normal.\n'
+            'Para clientes que todavía pagan en el sistema anterior.';
+    return AlertDialog(
+      title: Text(
+        '${_resuming ? 'Reanudar' : 'Pausar'} cobro — ${widget.businessName}',
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(12),
+                margin: const EdgeInsets.only(bottom: 14),
+                decoration: BoxDecoration(
+                  color: AppColors.accent.withValues(alpha: 0.08),
+                  border: Border.all(
+                    color: AppColors.accent.withValues(alpha: 0.25),
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  info,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    color: AppColors.foreground,
+                  ),
+                ),
+              ),
+              if (_resuming) ...[
+                _DateField(
+                  label: 'Próximo cobro',
+                  value: _nextDate,
+                  onChanged: (d) => setState(() => _nextDate = d),
+                ),
+                if (_dateError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      _dateError!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.destructive,
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 14),
+              ],
+              const _DialogLabel('Razón (obligatoria, queda en auditoría)'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _reasonController,
+                autofocus: !_resuming,
+                maxLines: 2,
+                minLines: 1,
+                decoration: InputDecoration(
+                  hintText: _resuming
+                      ? 'Ej: ya se canceló el cobro en el sistema anterior'
+                      : 'Ej: migración, paga en el sistema anterior hasta enero',
+                  border: const OutlineInputBorder(),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancelar'),
+        ),
+        FilledButton(
+          onPressed: _canSave
+              ? () => Navigator.of(context).pop(
+                    AutoChargePauseResult(
+                      reason: _reasonController.text.trim(),
+                      nextBillingDate: _resuming ? _nextDate : null,
+                    ),
+                  )
+              : null,
+          child: Text(_resuming ? 'Reanudar cobro' : 'Pausar cobro'),
         ),
       ],
     );

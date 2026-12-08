@@ -19,6 +19,8 @@ class SubscriptionBilling {
     this.suspendedAt,
     this.cancelledAt,
     this.cancellationReason,
+    this.autoChargePausedAt,
+    this.autoChargePauseReason,
     this.card,
     this.lastCharge,
     this.priceOverrideCents,
@@ -48,6 +50,13 @@ class SubscriptionBilling {
   final DateTime? suspendedAt;
   final DateTime? cancelledAt;
   final String? cancellationReason;
+
+  /// Desde cuándo el cobro automático está pausado (migración 0055): ni el
+  /// cron ni "Pagar sistema" le cobran. `null` = no está pausado.
+  final DateTime? autoChargePausedAt;
+
+  /// Por qué se pausó (sale de `noc_audit_log`).
+  final String? autoChargePauseReason;
   final BillingCard? card;
   final BillingLastCharge? lastCharge;
 
@@ -86,11 +95,14 @@ class SubscriptionBilling {
   int? get chargePriceCents => effectivePriceCents ?? priceCentsMonthly;
 
   bool get isTrial => billingStatus == 'trial';
+  bool get autoChargePaused => autoChargePausedAt != null;
   bool get hasVerifiedCard => card?.status == 'verified';
 
   /// Elegibilidad para el cron de cobro automático (`azul_charge_due`):
-  /// estado active/past_due + plan asignado + tarjeta verificada + <3 intentos.
+  /// estado active/past_due + plan asignado + tarjeta verificada + <3 intentos
+  /// + sin pausa.
   bool get autoChargeReady =>
+      !autoChargePaused &&
       (billingStatus == 'active' || billingStatus == 'past_due') &&
       planCode != null &&
       hasVerifiedCard &&
@@ -99,6 +111,7 @@ class SubscriptionBilling {
   /// Razones (en español, para UI) por las que el cobro automático NO correrá.
   List<String> get autoChargeBlockers {
     final reasons = <String>[];
+    if (autoChargePaused) reasons.add('Cobro automático pausado');
     if (billingStatus == 'trial') {
       reasons.add('Está en trial: el cron solo cobra estados Activa/Atrasada');
     } else if (billingStatus == 'suspended') {
@@ -139,6 +152,8 @@ class SubscriptionBilling {
       suspendedAt: _parseDate(json['suspended_at']),
       cancelledAt: _parseDate(json['cancelled_at']),
       cancellationReason: json['cancellation_reason'] as String?,
+      autoChargePausedAt: _parseDate(json['auto_charge_paused_at']),
+      autoChargePauseReason: json['auto_charge_pause_reason'] as String?,
       card: json['card'] == null
           ? null
           : BillingCard.fromJson(

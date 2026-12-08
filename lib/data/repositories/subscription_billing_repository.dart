@@ -89,6 +89,29 @@ class SubscriptionBillingRepository {
     return SubscriptionBilling.fromJson(Map<String, dynamic>.from(raw as Map));
   }
 
+  /// Pausa o reanuda el cobro automático de la mensualidad (migración 0055):
+  /// para clientes que todavía pagan en el sistema anterior. La tarjeta y el
+  /// acceso al POS no cambian. Reanudar exige [nextBillingDate] (hoy o
+  /// después); el servidor lo valida. `reason` es obligatoria (audit).
+  Future<SubscriptionBilling?> setAutoChargePause({
+    required String businessId,
+    required bool paused,
+    required String reason,
+    DateTime? nextBillingDate,
+  }) async {
+    final raw = await _client.rpc(
+      'admin_set_auto_charge_pause',
+      params: {
+        'p_business_id': businessId,
+        'p_paused': paused,
+        'p_reason': reason,
+        'p_next_billing_date': _dateOnly(nextBillingDate),
+      },
+    );
+    if (raw == null) return null;
+    return SubscriptionBilling.fromJson(Map<String, dynamic>.from(raw as Map));
+  }
+
   /// Fija un precio mensual especial para el plan ACTUAL del negocio
   /// (migración 0043). Tiene que ser menor al de lista; el servidor lo valida.
   /// [endsOn] es el último día en que aplica (`null` = sin vencimiento).

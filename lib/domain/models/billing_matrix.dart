@@ -103,6 +103,7 @@ class BillingMatrixRow {
     this.currentPeriodStart,
     this.currentPeriodEnd,
     this.consentGrantedAt,
+    this.autoChargePausedAt,
     this.card,
     this.lastCharge,
   });
@@ -142,6 +143,10 @@ class BillingMatrixRow {
   final DateTime? consentGrantedAt;
   final int currentAttemptNumber;
 
+  /// Desde cuándo el cobro automático está pausado (migración 0055). `null` =
+  /// no está pausado.
+  final DateTime? autoChargePausedAt;
+
   /// Tarjeta marcada como default en `azul_payment_methods`.
   final BillingCard? card;
   final int cardsCount;
@@ -153,6 +158,7 @@ class BillingMatrixRow {
   bool get hasCard => card != null;
   bool get cardVerified => card?.status == 'verified';
   bool get isActiveBusiness => businessStatus == 'active';
+  bool get autoChargePaused => autoChargePausedAt != null;
 
   /// Días hasta el próximo cobro. Negativo si la fecha ya pasó.
   int? get daysToNextCharge {
@@ -165,8 +171,9 @@ class BillingMatrixRow {
   }
 
   /// Misma regla que el cron `azul_charge_due`: estado cobrable, plan
-  /// asignado, tarjeta verificada y menos de 3 intentos.
+  /// asignado, tarjeta verificada, menos de 3 intentos y sin pausa.
   bool get autoChargeReady =>
+      !autoChargePaused &&
       (billingStatus == 'active' || billingStatus == 'past_due') &&
       planCode != null &&
       cardVerified &&
@@ -176,6 +183,7 @@ class BillingMatrixRow {
   /// Razones por las que el cobro automático no correrá, para el tooltip.
   List<String> get autoChargeBlockers {
     final reasons = <String>[];
+    if (autoChargePaused) reasons.add('Cobro automático pausado');
     switch (billingStatus) {
       case null:
         reasons.add('El negocio no tiene membresía');
@@ -240,6 +248,7 @@ class BillingMatrixRow {
       currentPeriodStart: parseDate(json['current_period_start']),
       currentPeriodEnd: parseDate(json['current_period_end']),
       consentGrantedAt: parseDate(json['consent_granted_at']),
+      autoChargePausedAt: parseDate(json['auto_charge_paused_at']),
       currentAttemptNumber: parseInt(json['current_attempt_number']),
       cardsCount: parseInt(json['cards_count']),
       card: json['card'] == null

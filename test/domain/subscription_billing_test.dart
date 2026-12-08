@@ -64,4 +64,35 @@ void main() {
       expect(b.chargePriceCents, 150000);
     });
   });
+
+  // Pausa del cobro automático (0055): clientes que todavía pagan en el
+  // sistema anterior. Un pausado nunca puede verse "listo para cobro".
+  group('cobro pausado', () {
+    test('respuesta previa a 0055: no está pausado y cobra', () {
+      final b = SubscriptionBilling.fromJson({
+        ..._base(),
+        'next_billing_date': '2026-12-20',
+        'card': {'status': 'verified'},
+      });
+
+      expect(b.autoChargePaused, isFalse);
+      expect(b.autoChargeReady, isTrue);
+      expect(b.autoChargeBlockers, isEmpty);
+    });
+
+    test('pausado: no cobra aunque todo lo demás esté listo', () {
+      final b = SubscriptionBilling.fromJson({
+        ..._base(),
+        'next_billing_date': '2026-12-20',
+        'card': {'status': 'verified'},
+        'auto_charge_paused_at': '2026-12-07T14:00:00Z',
+        'auto_charge_pause_reason': 'migración: paga en el sistema viejo',
+      });
+
+      expect(b.autoChargePaused, isTrue);
+      expect(b.autoChargeReady, isFalse);
+      expect(b.autoChargeBlockers, ['Cobro automático pausado']);
+      expect(b.autoChargePauseReason, 'migración: paga en el sistema viejo');
+    });
+  });
 }
